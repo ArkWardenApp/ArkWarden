@@ -69,13 +69,18 @@ struct CategoryModel: Identifiable, Hashable, Codable {
     var folders: [FolderModel]
     var files: [StoredFile]
     var kind: Kind
+    /// Stable, language-independent identity for built-in categories, so a
+    /// category matches on import regardless of the app's language at
+    /// creation time. `nil` for custom categories and for built-in
+    /// categories written before this field existed.
+    var builtInKind: VaultFileKind?
 
     enum Kind: Codable {
         case builtIn
         case custom
     }
 
-    init(id: UUID = UUID(), name: String, icon: String, color: CategoryColor, folders: [FolderModel] = [], files: [StoredFile] = [], kind: Kind = .custom) {
+    init(id: UUID = UUID(), name: String, icon: String, color: CategoryColor, folders: [FolderModel] = [], files: [StoredFile] = [], kind: Kind = .custom, builtInKind: VaultFileKind? = nil) {
         self.id = id
         self.name = name
         self.icon = icon
@@ -83,6 +88,7 @@ struct CategoryModel: Identifiable, Hashable, Codable {
         self.folders = folders
         self.files = files
         self.kind = kind
+        self.builtInKind = builtInKind
     }
 
     init(from decoder: Decoder) throws {
@@ -94,9 +100,10 @@ struct CategoryModel: Identifiable, Hashable, Codable {
         folders = (try? c.decode([FolderModel].self, forKey: .folders)) ?? []
         files = (try? c.decode([StoredFile].self, forKey: .files)) ?? []
         kind = (try? c.decode(Kind.self, forKey: .kind)) ?? .custom
+        builtInKind = try? c.decode(VaultFileKind?.self, forKey: .builtInKind)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, icon, color, folders, files, kind
+        case id, name, icon, color, folders, files, kind, builtInKind
     }
 }
