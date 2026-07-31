@@ -2,30 +2,43 @@ import Foundation
 import CryptoKit
 import Security
 
-/// Non-extractable Secure Enclave P-256 key used to device-bind the pattern
+/// Manages the Secure Enclave key pair used to device-bind the pattern-derived
 /// wrapping key.
 ///
-/// A software P-256 key pair is generated once; only the public key is stored
-/// ("vault.se.peer.public"). The private key is discarded. The wrapping secret
-/// is ECDH(SE private, stored peer public).
+/// Construction:
+///   The SE holds a non-extractable P-256 private key. A software P-256 key pair
+///   is generated once at setup; its private key is discarded immediately and
+///   only its public key is persisted ("vault.se.peer.public"). The wrapping
+///   secret is ECDH(SE private, stored peer public), which is deterministic and
+///   stable across unlocks. The peer public key is not a secret: it is useless
+///   without the SE private key, which never leaves the Enclave.
 ///
-/// Do not create this key with biometry flags. Biometry enrollment would
-/// invalidate it and make the pattern wrap unrecoverable.
+/// The SE key is a device-binding factor, not an auth factor. It must NEVER be
+/// created with `.biometryCurrentSet` or any biometry flag: enrolling a new
+/// face or fingerprint would invalidate the key and permanently destroy the
+/// pattern-wrapped master key. Biometric unlock is a separate, optional second
+/// factor in the app and does not use this key.
 enum SecureEnclaveKey {
+
+    /// Gates creation of new v2 material. Vaults already at v2 keep unlocking
+    /// through the marker-driven read paths regardless.
+    static let featureEnabled = true
 
     private static let service           = "com.arkwarden.vault"
     private static let peerPublicAccount = "vault.se.peer.public"
     private static let applicationTag    = Data("com.arkwarden.vault.se.wrap".utf8)
 
-    /// True when a Secure Enclave (or Simulator emulation) is available.
+    /// False on hardware without a Secure Enclave. Simulators that emulate the
+    /// Enclave return true; those that do not fall back to v1.
     static var isAvailable: Bool {
         SecureEnclave.isAvailable
     }
 
     // MARK: - Load / create
 
-    /// Returns the SE private key, creating it and the peer public key if needed.
-    /// Returns nil when the SE is unavailable or setup fails.
+    /// Returns the SE private key, creating it (and the peer public key) on
+    /// first call. Idempotent. Returns nil when the SE is unavailable or any
+    /// step fails; callers then stay on the v1 path.
     @discardableResult
     static func loadOrCreate() -> SecKey? {
         guard isAvailable else { return nil }
@@ -37,11 +50,18 @@ enum SecureEnclaveKey {
         } else {
             return nil
         }
+        // The key alone is not usable for wrapping: ECDH also needs the peer
+        // public key. Treat "key exists but no peer can be ensured" as failure
+        // so callers never stamp v2 against half-created material.
         guard ensurePeerPublic() else { return nil }
         return key
     }
 
-    /// ECDH(SE private, peer public) via X9.63 SHA-256 KDF, 32 bytes.
+    /// ECDH(SE private, stored peer public) via the X9.63 SHA-256 KDF,
+    /// requesting exactly 32 bytes. Returns nil when the SE key or the peer
+    /// public key is missing or the exchange fails. The HKDF input layout
+    /// depends on this output being exactly 32 bytes; do not change the
+    /// algorithm without updating that layout.
     static func sharedSecret() -> Data? {
         guard let privateKey = loadPrivateKey(),
               let peerPublic = loadPeerPublicKey() else { return nil }
@@ -60,7 +80,7 @@ enum SecureEnclaveKey {
         return shared
     }
 
-    /// Removes the SE private key and the stored peer public key.
+    /// Removes the SE private key AND the stored peer public key.
     static func delete() {
         let keyQuery: [String: Any] = [
             kSecClass as String:              kSecClassKey,
@@ -87,11 +107,15 @@ enum SecureEnclaveKey {
         ]
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        // Should always be a SecKey given the query; nil on anything else,
+        // which callers treat as "SE unusable" instead of crashing the
+        // unlock path.
         guard let result, CFGetTypeID(result) == SecKeyGetTypeID() else { return nil }
         return (result as! SecKey)
     }
 
     private static func createPrivateKey() -> SecKey? {
+        // .privateKeyUsage only. No biometry flags, ever; see the type comment.
         var accessError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
@@ -114,6 +138,9 @@ enum SecureEnclaveKey {
         return SecKeyCreateRandomKey(attributes as CFDictionary, &error)
     }
 
+    /// Generates the software peer key pair on first call, persists only the
+    /// public key, and lets the private key go out of scope unused. Returns
+    /// true when a peer public key exists in the Keychain afterwards.
     private static func ensurePeerPublic() -> Bool {
         if readPeerPublicData() != nil { return true }
 
@@ -126,6 +153,7 @@ enum SecureEnclaveKey {
               let softwarePublic = SecKeyCopyPublicKey(softwarePrivate),
               let publicData = SecKeyCopyExternalRepresentation(softwarePublic, &error) as Data?
         else { return false }
+        // softwarePrivate is discarded here, never persisted and never used.
         return writePeerPublicData(publicData)
     }
 
