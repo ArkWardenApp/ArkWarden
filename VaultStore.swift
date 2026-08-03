@@ -41,6 +41,34 @@ enum PatternChangeResult {
     case success, wrongPattern, unavailable, failed
 }
 
+/// Outcome of a Keychain read, keeping "absent" and "could not read" apart.
+enum KeychainReadResult {
+    case found(Data)
+    /// `errSecItemNotFound`: the item is definitively not there.
+    case notFound
+    /// Any other status. Absence cannot be concluded from this.
+    case failed(OSStatus)
+}
+
+/// Why the per-vault PBKDF2 salt could not be provided.
+///
+/// Every case must stop the operation. The salt is an input to every key
+/// derivation, so continuing with a different one produces keys that cannot
+/// unwrap anything already stored.
+enum VaultSaltError: Error {
+    /// Secure random generation failed.
+    case generationFailed
+    /// The new salt could not be persisted, or did not read back identically.
+    case persistenceFailed
+    /// A vault exists but its salt is gone. The stored wraps can only be
+    /// opened with that salt, so creating a replacement would make the loss
+    /// permanent.
+    case missingFromExistingVault
+    /// A Keychain read failed, so whether a vault exists is unknown. Usually
+    /// transient: the next unlock retries.
+    case unavailable
+}
+
 final class VaultStore {
 
     nonisolated static let shared = VaultStore()
@@ -69,21 +97,22 @@ final class VaultStore {
     private let pbkdf2Iterations: UInt32 = 600_000
 
     /// Derives a 256-bit wrapping key from a pattern using PBKDF2-HMAC-SHA256.
-    func deriveKey(from pattern: [Int]) -> SymmetricKey {
+    /// Throws `VaultSaltError` when the per-vault salt cannot be provided.
+    func deriveKey(from pattern: [Int]) throws -> SymmetricKey {
         let password = Data(pattern.map(String.init).joined(separator: "-").utf8)
-        return pbkdf2(password: password)
+        return try pbkdf2(password: password)
     }
 
     /// Derives a 256-bit wrapping key from a BIP-39 phrase using PBKDF2-HMAC-SHA256.
-    func deriveKey(fromPhrase words: [String]) -> SymmetricKey {
+    /// Throws `VaultSaltError` when the per-vault salt cannot be provided.
+    func deriveKey(fromPhrase words: [String]) throws -> SymmetricKey {
         let canonical = words.map { $0.lowercased().trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
         let password = Data(canonical.utf8)
-        return pbkdf2(password: password)
+        return try pbkdf2(password: password)
     }
 
-    func pbkdf2(password: Data) -> SymmetricKey {
-        let salt = vaultSalt()
-        return pbkdf2(password: password, salt: salt)
+    func pbkdf2(password: Data) throws -> SymmetricKey {
+        pbkdf2(password: password, salt: try vaultSalt())
     }
 
     /// PBKDF2 derivation with an explicit salt, for callers that supply the
@@ -111,14 +140,54 @@ final class VaultStore {
         return SymmetricKey(data: derived)
     }
 
-    /// Returns the per-vault random salt, generating and storing it on first call.
-    private func vaultSalt() -> Data {
-        if let existing = keychainRead(account: pbkdf2SaltAccount) { return existing }
-        var salt = Data(count: 32)
-        salt.withUnsafeMutableBytes {
-            _ = SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!)
+    /// Returns the per-vault random salt, creating it only for a genuinely new
+    /// vault. Throws rather than substituting a fresh salt: the salt is an input
+    /// to every derivation, so a different one silently produces keys that
+    /// cannot unwrap any material already stored.
+    private func vaultSalt() throws -> Data {
+        switch keychainReadResult(account: pbkdf2SaltAccount) {
+        case .found(let salt):
+            return salt
+        case .failed:
+            // The salt may well exist; we simply could not read it. Creating one
+            // now would overwrite it.
+            throw VaultSaltError.unavailable
+        case .notFound:
+            break
         }
-        keychainWrite(salt, account: pbkdf2SaltAccount)
+
+        // No salt. Only a vault that does not exist yet may have one created,
+        // so establish existence from the master wrap, and refuse unless that
+        // read is conclusive.
+        switch keychainReadResult(account: masterPatternAccount) {
+        case .found:
+            throw VaultSaltError.missingFromExistingVault
+        case .failed:
+            throw VaultSaltError.unavailable
+        case .notFound:
+            return try createVaultSalt()
+        }
+    }
+
+    /// Generates and persists a new salt, verifying it by reading it back.
+    /// Only called for a vault with no existing key material.
+    private func createVaultSalt() throws -> Data {
+        var salt = Data(count: 32)
+        let generated = salt.withUnsafeMutableBytes { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, 32, base)
+        }
+        guard generated == errSecSuccess else { throw VaultSaltError.generationFailed }
+
+        guard keychainWrite(salt, account: pbkdf2SaltAccount) else {
+            throw VaultSaltError.persistenceFailed
+        }
+        // Read back: a write that reports success but does not persist would
+        // otherwise produce a vault whose material cannot be re-derived.
+        guard case .found(let stored) = keychainReadResult(account: pbkdf2SaltAccount),
+              stored == salt else {
+            throw VaultSaltError.persistenceFailed
+        }
         return salt
     }
 
@@ -129,18 +198,20 @@ final class VaultStore {
     /// repair) must pass an explicit target instead, because the marker does
     /// not exist yet at that moment.
     func currentWrapVersion() -> WrapVersion {
-        return keychainRead(account: wrapVersionAccount)?.first == 2 ? .v2 : .v1
+        let account = wrapVersionAccount
+        return keychainRead(account: account)?.first == 2 ? .v2 : .v1
     }
 
     /// Persists the marker. v1 is represented by an absent marker so that
     /// legacy vaults and downgraded repairs look identical to read paths.
     @discardableResult
     private func writeWrapVersion(_ version: WrapVersion) -> Bool {
+        let account = wrapVersionAccount
         switch version {
         case .v2:
-            return keychainWrite(Data([2]), account: wrapVersionAccount)
+            return keychainWrite(Data([2]), account: account)
         case .v1:
-            keychainDelete(account: wrapVersionAccount)
+            keychainDelete(account: account)
             return true
         }
     }
@@ -155,13 +226,20 @@ final class VaultStore {
     /// The HKDF info string is a fixed domain-separation constant for THIS
     /// construction, unrelated to WrapVersion. Never change it: every derived
     /// wrapping key changes with it, and every migrated vault stops unlocking.
-    private func wrappingKey(forPattern pattern: [Int], target: WrapVersion) -> SymmetricKey? {
-        candidateKey(patternKey: deriveKey(from: pattern), target: target)
+    /// Throwing and nil mean different things here and must stay separate: nil
+    /// is "v2 requested, SE secret unavailable" and routes to repair, while a
+    /// throw is a salt failure. Folding one into the other would let a Keychain
+    /// hiccup trigger the Secure Enclave repair flow.
+    private func wrappingKey(forPattern pattern: [Int], target: WrapVersion) throws -> SymmetricKey? {
+        try candidateKey(patternKey: try deriveKey(from: pattern), target: target)
     }
 
-    /// Builds a candidate wrapping key from an ALREADY-DERIVED pattern key, so
-    /// the resolver can test both versions from a single PBKDF2 run.
-    private func candidateKey(patternKey: SymmetricKey, target: WrapVersion) -> SymmetricKey? {
+    /// Builds a candidate wrapping key from an ALREADY-DERIVED pattern key.
+    /// The version resolver depends on this split: both version candidates share
+    /// one PBKDF2 run, so testing the second version costs one ECDH + HKDF +
+    /// SHA-256 instead of another 600k iterations. A wrong draw must stay as
+    /// fast as it is today.
+    private func candidateKey(patternKey: SymmetricKey, target: WrapVersion) throws -> SymmetricKey? {
         guard target == .v2 else { return patternKey }
         guard let shared = SecureEnclaveKey.sharedSecret() else { return nil }
 
@@ -169,7 +247,7 @@ final class VaultStore {
         ikm.append(shared)                                   // 32 bytes, fixed order
         return HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: ikm),
-            salt: vaultSalt(),
+            salt: try vaultSalt(),
             info: Data("arkwarden.se.wrap.v1".utf8),
             outputByteCount: 32
         )
@@ -252,10 +330,23 @@ final class VaultStore {
     /// Returns false when any Keychain write fails; callers must not advance
     /// onboarding or treat the vault as created.
     func setupVault(pattern: [Int]) -> Bool {
+        do { return try setupVaultThrowing(pattern: pattern) }
+        catch {
+            // Salt unavailable: leave nothing half-written so onboarding can
+            // retry cleanly, and never advance as if the vault were created.
+            clearStoredPattern()
+            return false
+        }
+    }
+
+    private func setupVaultThrowing(pattern: [Int]) throws -> Bool {
         let masterKey = SymmetricKey(size: .bits256)
 
-        // A new vault must never inherit a stale SE key, marker, side account,
-        // or pending repair flag. Runs only at new-vault creation.
+        // Keychain survives app deletion, so a reinstall must never inherit a
+        // stale SE key, marker, half-migrated side accounts, or a pending
+        // repair flag from a previous vault. A stale flag would make every
+        // verify on the fresh vault read unavailable. Safe here: this runs
+        // only at new-vault creation.
         writeWrapVersion(.v1)
         deleteStagedWrap()
         keychainDelete(account: patternRepairPendingAccount)
@@ -265,11 +356,11 @@ final class VaultStore {
         var wrapKey: SymmetricKey?
         if SecureEnclaveKey.featureEnabled, SecureEnclaveKey.isAvailable,
            SecureEnclaveKey.loadOrCreate() != nil {
-            wrapKey = wrappingKey(forPattern: pattern, target: .v2)
+            wrapKey = try wrappingKey(forPattern: pattern, target: .v2)
             if wrapKey != nil { target = .v2 }
         }
-        // The v1 derivation is plain PBKDF2 and cannot fail.
-        let key = wrapKey ?? wrappingKey(forPattern: pattern, target: .v1)!
+        // v1 is plain PBKDF2, so it only fails if the salt does, which throws.
+        let key = try wrapKey ?? wrappingKey(forPattern: pattern, target: .v1)!
 
         guard storeMasterKey(masterKey, wrappedWith: key, account: masterPatternAccount),
               storeHash(of: key, account: hashAccount),
@@ -279,7 +370,6 @@ final class VaultStore {
             clearStoredPattern()
             return false
         }
-
         return true
     }
 
@@ -291,7 +381,6 @@ final class VaultStore {
     /// Wrap and hash are written as a pair: if the hash write fails after the
     /// wrap succeeded, the previous wrap is restored so verify and unwrap stay
     /// aligned with the pattern the user still knows.
-    @discardableResult
     func changePattern(current: [Int], new: [Int]) -> PatternChangeResult {
         switch verifyPattern(current) {
         case .unavailable: return .unavailable
@@ -307,15 +396,17 @@ final class VaultStore {
         guard let masterKey = resolvedMasterKey(pattern: current) else {
             return .wrongPattern
         }
-        guard let newKey = wrappingKey(forPattern: new, target: currentWrapVersion()) else {
+        // `try?` collapses a salt failure into the same .unavailable routing
+        // already used when the SE secret is missing: both mean "cannot derive
+        // right now", and neither is a wrong pattern.
+        guard let newKey = try? wrappingKey(forPattern: new, target: currentWrapVersion()) ?? nil else {
             return .unavailable
         }
         guard promoteStagedWrapIfNeeded() else { return .failed }
         // Snapshot after promote so rollback restores the live primary, not a
         // stale pre-promotion blob. Optional by contract: the verify and
         // unwrap above mean a wrap must exist here, but treating "absent" as a
-        // hard failure would break a first-time bind, so this path does not
-        // repeat that assumption.
+        // path does not repeat that assumption.
         let previousWrapped = keychainRead(account: masterPatternAccount)
         guard storeWrapAndHash(
             masterKey: masterKey,
@@ -335,10 +426,12 @@ final class VaultStore {
     /// the vault migrates to v2 at its next successful pattern unlock. Callers
     /// must never reach this on a v2 vault; the unlock path gates it.
     /// Returns false when wrap/hash/marker persistence fails, so a caller
-    /// never treats a vault without a pattern wrap as set up.
+    /// throw rather than leave a vault with no pattern wrap.
     func setupVault(pattern: [Int], existingKey: SymmetricKey) -> Bool {
         promoteStagedWrapIfNeeded()
-        let key = wrappingKey(forPattern: pattern, target: .v1)!
+        guard let key = try? wrappingKey(forPattern: pattern, target: .v1) ?? nil else {
+            return false
+        }
         let previousWrapped = keychainRead(account: masterPatternAccount)
         guard storeMasterKey(existingKey, wrappedWith: key, account: masterPatternAccount) else { return false }
         guard storeHash(of: key, account: hashAccount) else {
@@ -364,7 +457,7 @@ final class VaultStore {
         // Version-aware unwrap on the pattern side only. The phrase wrap stays
         // plain: it must remain reproducible off-device.
         guard let masterKey = masterKey(fromPattern: pattern) else { return false }
-        let phraseKey = deriveKey(fromPhrase: words)
+        guard let phraseKey = try? deriveKey(fromPhrase: words) else { return false }
         return storeMasterKey(masterKey, wrappedWith: phraseKey, account: masterPhraseAccount)
     }
 
@@ -376,21 +469,24 @@ final class VaultStore {
     }
 
     /// Version resolver, unwrap side, where a stale marker is healed. The
-    /// marker chooses which candidate to try first; the authenticated unwrap
-    /// decides which is correct, and is attempted even if the hash disagreed.
+    /// chooses which candidate to try first; the authenticated unwrap decides
+    /// what is true. The unwrap is attempted even when the hash disagreed:
+    /// AES-GCM authentication is definitive and a stale hash must not veto it.
     private func resolvedMasterKey(pattern: [Int]) -> SymmetricKey? {
         guard let wrapped = wrappedPatternData() else { return nil }
-        let patternKey = deriveKey(from: pattern)
+        guard let patternKey = try? deriveKey(from: pattern) else { return nil }
         let marker = currentWrapVersion()
         let order: [WrapVersion] = marker == .v2 ? [.v2, .v1] : [.v1, .v2]
         for version in order {
-            guard let key = candidateKey(patternKey: patternKey, target: version),
+            guard let key = try? candidateKey(patternKey: patternKey, target: version),
                   let master = unwrapMasterKey(with: key, wrapped: wrapped) else { continue }
             if version != marker {
-                // The material proved the marker stale: rewrite it to what
-                // actually unwrapped and drop the side accounts. Non-fatal on
-                // failure: the unwrap already succeeded, so the key is
-                // returned and the heal simply retries at the next unlock.
+                // SELF-HEAL: the material proved the marker stale. Rewrite the
+                // marker to what actually unwrapped and drop the side accounts.
+                // NON-FATAL on failure: the unwrap already succeeded, so the
+                // key is returned regardless; a stale marker just means the
+                // resolver retries this same heal at the next draw. A
+                // transient Keychain error must never fail a healable unlock.
                 writeWrapVersion(version)
                 deleteStagedWrap()
             }
@@ -403,14 +499,17 @@ final class VaultStore {
 
     /// Unwraps and returns the master key using a recovery phrase. Returns nil if phrase is wrong.
     func masterKey(fromPhrase words: [String]) -> SymmetricKey? {
-        let phraseKey = deriveKey(fromPhrase: words)
+        guard let phraseKey = try? deriveKey(fromPhrase: words) else { return nil }
         return unwrapMasterKey(with: phraseKey, account: masterPhraseAccount)
     }
 
     // MARK: - Pattern hash (fast verification without full unwrap)
 
-    /// Stores SHA-256 of the WRAPPING key, so at v2 the hash is over the
-    /// SE-mixed key and verification requires the Enclave too.
+    /// Stores SHA-256 of the WRAPPING key. At v1 that is the pattern-derived
+    /// key, as before. At v2 it is the SE-mixed key, which is the point: a
+    /// hash the SE does not participate in is an offline oracle for the
+    /// pattern, and wrapping the master key alone would not close the offline
+    /// attack. Do not "optimise" this back to hashing the pattern key.
     /// Not `@discardableResult`: a failed hash write desyncs verify from unwrap.
     private func storeHash(of wrappingKey: SymmetricKey, account: String) -> Bool {
         let keyData = wrappingKey.withUnsafeBytes { Data($0) }
@@ -455,7 +554,7 @@ final class VaultStore {
     ///
     /// The marker chooses which candidate to try first; both candidates share
     /// one PBKDF2 run. The fallback is unconditional: the marker can outlive
-    /// the material (an older build can rewrite wrap and hash
+    /// the material (an older build rewrites wrap and hash
     /// as v1 but cannot touch a marker it has never heard of), and without
     /// the fallback the CORRECT pattern reads as a mismatch in that state.
     private func verify(_ pattern: [Int]) -> PatternVerification {
@@ -468,12 +567,14 @@ final class VaultStore {
         }
         guard let stored = storedPatternHash() else { return .mismatch }
 
-        let patternKey = deriveKey(from: pattern)
+        // A salt failure means the check cannot run at all, which is what
+        // .unavailable exists for.
+        guard let patternKey = try? deriveKey(from: pattern) else { return .unavailable }
         let marker = currentWrapVersion()
         let order: [WrapVersion] = marker == .v2 ? [.v2, .v1] : [.v1, .v2]
         var markerCandidateDerivable = false
         for version in order {
-            guard let key = candidateKey(patternKey: patternKey, target: version) else { continue }
+            guard let key = try? candidateKey(patternKey: patternKey, target: version) else { continue }
             if version == marker { markerCandidateDerivable = true }
             let keyData = key.withUnsafeBytes { Data($0) }
             if Data(SHA256.hash(data: keyData)) == stored { return .match }
@@ -499,14 +600,22 @@ final class VaultStore {
         keychainDelete(account: patternRepairPendingAccount)
     }
 
+    // MARK: - v1 -> v2 migration (Secure Enclave)
+
+    /// Migrates the main pattern wrap to v2. Call only right after a
+    /// SUCCESSFUL pattern unlock, with the pattern and the unwrapped master
+    /// key in hand. Safe to call every unlock: it no-ops at v2 (after retrying
+    /// a pending promotion) and aborts without writing on any failure, leaving
+    /// the vault at v1 to retry at the next unlock.
     func migrateMainWrapIfNeeded(pattern: [Int], masterKey: SymmetricKey) {
         migrateWrapIfNeeded(pattern: pattern, key: masterKey)
     }
 
-    /// Staged migration: the primary account is never mutated while the marker
-    /// still says v1. The new wrap goes to a side account and the marker write
-    /// is the single atomic switch, so an interruption at any point leaves a
-    /// vault that still opens. Promotion can be retried at any later unlock.
+    /// The staged migration. The primary
+    /// account is never mutated while the marker still says v1: the new wrap
+    /// goes to a side account, and the marker write is the single atomic
+    /// switch. Readers prefer the side account while the marker is v2, so the
+    /// final promotion is an optimisation that can be retried at any unlock.
     private func migrateWrapIfNeeded(pattern: [Int], key: SymmetricKey) {
         guard SecureEnclaveKey.featureEnabled else { return }
         guard currentWrapVersion() == .v1 else {
@@ -520,7 +629,9 @@ final class VaultStore {
         // returning non-nil at .v2 structurally guarantees the SE shared
         // secret participated; a plain round-trip alone could not tell a v1
         // key from a v2 one.
-        guard let wrapKey = wrappingKey(forPattern: pattern, target: .v2) else { return }
+        // A salt failure aborts the migration silently: the vault stays v1 and
+        // retries at the next unlock, exactly as when the SE is unavailable.
+        guard let wrapKey = try? wrappingKey(forPattern: pattern, target: .v2) else { return }
 
         // Verify in memory before any Keychain write.
         let keyData = key.withUnsafeBytes { Data($0) }
@@ -564,6 +675,13 @@ final class VaultStore {
     /// rather than bricking. The marker is rewritten to match the material.
     @discardableResult
     func rekeyPattern(_ newPattern: [Int], masterKey: SymmetricKey) -> Bool {
+        // On a salt failure the repair-pending flag stays set, so repair is
+        // offered again rather than the vault appearing healthy.
+        do { return try rekeyPatternThrowing(newPattern, masterKey: masterKey) }
+        catch { return false }
+    }
+
+    private func rekeyPatternThrowing(_ newPattern: [Int], masterKey: SymmetricKey) throws -> Bool {
         // Marks the vault as needing repair before the SE state is destroyed,
         // so an interrupted re-key stays detectable. Cleared only once every
         // write below has landed; if the flag cannot be written, abort before
@@ -576,10 +694,10 @@ final class VaultStore {
         var wrapKey: SymmetricKey?
         if SecureEnclaveKey.featureEnabled, SecureEnclaveKey.isAvailable,
            SecureEnclaveKey.loadOrCreate() != nil {
-            wrapKey = wrappingKey(forPattern: newPattern, target: .v2)
+            wrapKey = try wrappingKey(forPattern: newPattern, target: .v2)
             if wrapKey != nil { target = .v2 }
         }
-        let key = wrapKey ?? wrappingKey(forPattern: newPattern, target: .v1)!
+        let key = try wrapKey ?? wrappingKey(forPattern: newPattern, target: .v1)!
 
         guard storeMasterKey(masterKey, wrappedWith: key, account: masterPatternAccount),
               storeHash(of: key, account: hashAccount),
@@ -643,25 +761,59 @@ final class VaultStore {
         return dir
     }
 
+    /// Validates `filename` and resolves it to a URL inside the vault directory.
+    ///
+    /// Two independent checks. The UUID match is the real gate: every filename
+    /// this store writes comes from `UUID().uuidString`. Containment is the
+    /// backstop, so that a future change to what counts as a valid name cannot
+    /// silently become a path-traversal hole.
+    ///
+    /// `appendingPathComponent` does not reject `..`, so without this a filename
+    /// could resolve outside the vault directory entirely.
+    ///
+    /// The index file (`index`) is not a UUID,
+    /// so this rejects them too. That is intended: they have their own URL
+    /// accessors and must never be reachable through a per-file call.
+    private nonisolated func validatedFileURL(_ filename: String) throws -> URL {
+        guard UUID(uuidString: filename) != nil else {
+            throw VaultError.invalidFilename
+        }
+        let directory = vaultDirectory.standardizedFileURL
+        let url = directory.appendingPathComponent(filename).standardizedFileURL
+        // Compare the parent directory rather than a path prefix: a prefix test
+        // would also accept a sibling directory whose name merely starts the
+        // same way.
+        guard url.deletingLastPathComponent() == directory else {
+            throw VaultError.invalidFilename
+        }
+        return url
+    }
+
     /// Encrypts `data` and writes it to disk. Returns the filename used.
     nonisolated func writeFile(id: UUID, data: Data, key: SymmetricKey) throws -> String {
         let encrypted = try encrypt(data, key: key)
         let filename = id.uuidString
-        let url = vaultDirectory.appendingPathComponent(filename)
+        let url = try validatedFileURL(filename)
         try encrypted.write(to: url, options: .atomic)
         return filename
     }
 
     /// Reads and decrypts a file from disk.
+    /// Throws `VaultError.invalidFilename` before touching the filesystem when
+    /// the name is not one this store could have written.
     nonisolated func readFile(filename: String, key: SymmetricKey) throws -> Data {
-        let url = vaultDirectory.appendingPathComponent(filename)
+        let url = try validatedFileURL(filename)
         let encrypted = try Data(contentsOf: url)
         return try decrypt(encrypted, key: key)
     }
 
     /// Deletes a file from disk.
-    func deleteFile(filename: String) {
-        let url = vaultDirectory.appendingPathComponent(filename)
+    ///
+    /// Throws only for an invalid filename. A valid name whose file is already
+    /// gone is the common case and stays a silent no-op, so the error means one
+    /// thing: the caller passed something this store could not have written.
+    func deleteFile(filename: String) throws {
+        let url = try validatedFileURL(filename)
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -705,7 +857,12 @@ final class VaultStore {
 
     // MARK: - Keychain helpers
 
-    nonisolated func keychainRead(account: String) -> Data? {
+    /// Reads a Keychain item, distinguishing "definitively absent" from "the
+    /// read failed". `keychainRead` collapses both to nil, which is fine for
+    /// callers that only need the value, but not for deciding whether a vault
+    /// exists: treating a failed read as "absent" would let key material be
+    /// created over a vault that already has some.
+    nonisolated func keychainReadResult(account: String) -> KeychainReadResult {
         let query: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -714,8 +871,21 @@ final class VaultStore {
             kSecMatchLimit as String:  kSecMatchLimitOne
         ]
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
-        return result as? Data
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data else { return .failed(status) }
+            return .found(data)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .failed(status)
+        }
+    }
+
+    nonisolated func keychainRead(account: String) -> Data? {
+        if case .found(let data) = keychainReadResult(account: account) { return data }
+        return nil
     }
 
     /// Writes `data` to the Keychain. Returns true only when the underlying
@@ -750,8 +920,12 @@ final class VaultStore {
 
 // MARK: - Errors
 
-enum VaultError: Error {
+enum VaultError: Error, Equatable {
     case encryptionFailed
     case decryptionFailed
     case fileNotFound
+    /// The filename is not one this store could have written. Distinct from
+    /// `fileNotFound`: a missing file is ordinary, but an invalid name means the
+    /// index is corrupt or a caller is passing something it should not.
+    case invalidFilename
 }

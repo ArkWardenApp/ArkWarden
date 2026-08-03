@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// BIP-39 English wordlist and phrase generation.
 ///
@@ -13,13 +12,29 @@ enum BIP39 {
 
     /// Generates a cryptographically random phrase from the BIP-39 English wordlist.
     /// - Parameter count: 12 or 24.
+    /// - Returns: `count` distinct words, or an empty array if secure random
+    ///   generation fails. Never returns a short or partly random phrase:
+    ///   callers must treat empty as failure rather than store a weak phrase.
     static func generatePhrase(count: Int) -> [String] {
+        // Words are drawn without replacement, so asking for more than the list
+        // holds could never terminate.
+        guard count > 0, count <= wordlist.count else { return [] }
+
         var result: [String] = []
         var used = Set<Int>()
         let total = wordlist.count
         while result.count < count {
             var raw: UInt32 = 0
-            _ = SecRandomCopyBytes(kSecRandomDefault, 4, &raw)
+            let status = withUnsafeMutableBytes(of: &raw) { buffer -> Int32 in
+                guard let base = buffer.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, buffer.count, base)
+            }
+            // A failed draw must not fall back to a predictable value: the
+            // phrase is the vault's recovery credential.
+            guard status == errSecSuccess else { return [] }
+
+            // 2048 is a power of two, so the modulo introduces no bias. This
+            // holds only while the list is exactly that length.
             let idx = Int(raw) % total
             if used.insert(idx).inserted {
                 result.append(wordlist[idx])
@@ -29,47 +44,10 @@ enum BIP39 {
     }
 
     /// Returns true if every word exists in the BIP-39 wordlist.
-    /// Use for per-word UI feedback. For full phrase validation use `hasValidChecksum`.
+    /// Phrases carry no checksum by design, so this is the only word-level check.
     static func isValid(_ words: [String]) -> Bool {
         let set = Set(wordlist)
         return words.allSatisfy { set.contains($0.lowercased().trimmingCharacters(in: .whitespaces)) }
-    }
-
-    /// Returns true if the phrase is a valid BIP-39 mnemonic with correct checksum.
-    /// Rejects wrong-order phrases and random-word combinations even if all words exist.
-    static func hasValidChecksum(_ words: [String]) -> Bool {
-        guard [12, 15, 18, 21, 24].contains(words.count) else { return false }
-        let wordToIndex = Dictionary(uniqueKeysWithValues: wordlist.enumerated().map { ($1, $0) })
-        let indices = words.compactMap { wordToIndex[$0.lowercased().trimmingCharacters(in: .whitespaces)] }
-        guard indices.count == words.count else { return false }
-
-        // Reconstruct the bit string from word indices (11 bits each)
-        var bits = [UInt8]()
-        bits.reserveCapacity(indices.count * 11)
-        for index in indices {
-            for shift in stride(from: 10, through: 0, by: -1) {
-                bits.append(UInt8((index >> shift) & 1))
-            }
-        }
-
-        let totalBits = bits.count                  // e.g. 132 for 12 words
-        let checksumLen = words.count / 3           // 4 for 12 words, 8 for 24 words
-        let entropyLen = totalBits - checksumLen
-
-        // Reconstruct entropy bytes
-        var entropy = Data(count: entropyLen / 8)
-        for byteIdx in 0..<(entropyLen / 8) {
-            var byte: UInt8 = 0
-            for bit in 0..<8 { byte = (byte << 1) | bits[byteIdx * 8 + bit] }
-            entropy[byteIdx] = byte
-        }
-
-        // Compute SHA-256 and extract expected checksum bits
-        let firstHashByte = Array(SHA256.hash(data: entropy))[0]
-        let expectedChecksum = (0..<checksumLen).map { UInt8((firstHashByte >> (7 - $0)) & 1) }
-        let actualChecksum = Array(bits[entropyLen...])
-
-        return actualChecksum == expectedChecksum
     }
 
     // MARK: - Full 2048-word English wordlist
