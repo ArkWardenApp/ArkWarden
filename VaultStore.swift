@@ -9,8 +9,8 @@ import CommonCrypto
 /// Architecture:
 ///   The main vault has a random 256-bit master key that encrypts all of its
 ///   data. That master key is wrapped (AES-GCM) by two separate credential keys:
-///     1. pattern-derived key, stored as "master.wrapped.pattern"
-///     2. phrase-derived key, stored as "master.wrapped.phrase"
+///     1. pattern-derived key: stored as "master.wrapped.pattern"
+///     2. phrase-derived key: stored as "master.wrapped.phrase"
 ///   Unlocking with either credential unwraps the same master key.
 ///
 ///   No master key is ever stored unwrapped.
@@ -30,8 +30,8 @@ enum WrapVersion {
 ///   match:       the pattern is correct.
 ///   mismatch:    the pattern is wrong.
 ///   unavailable: the check could not run at all (v2 vault, SE key unusable).
-///                Callers must route to recovery or repair, never fall back to
-///                the v1 derivation.
+///                Callers must route to recovery or repair; never count this as
+///                a wrong attempt and never fall back to the v1 derivation.
 enum PatternVerification {
     case match, mismatch, unavailable
 }
@@ -39,6 +39,32 @@ enum PatternVerification {
 /// Result of a pattern change.
 enum PatternChangeResult {
     case success, wrongPattern, unavailable, failed
+}
+
+/// Outcome of loading a category index, keeping "empty" and "damaged" apart.
+///
+/// - `missing`: no index file. A new vault.
+///   **Normal, never damage.**
+/// - `ok`: loaded, either from the primary or healed from the spare.
+/// - `damaged`: bytes exist and neither copy opens. The vault must not be shown
+///   as empty, and nothing may overwrite the file.
+enum IndexLoadResult {
+    case missing
+    case ok([CategoryModel])
+    case damaged
+
+    /// Categories for display-only callers. Empty for both `missing` and
+    /// `damaged`, which is why anything that acts on the difference must switch
+    /// on the case instead.
+    var categories: [CategoryModel] {
+        if case .ok(let categories) = self { return categories }
+        return []
+    }
+
+    var isDamaged: Bool {
+        if case .damaged = self { return true }
+        return false
+    }
 }
 
 /// Outcome of a Keychain read, keeping "absent" and "could not read" apart.
@@ -60,9 +86,8 @@ enum VaultSaltError: Error {
     case generationFailed
     /// The new salt could not be persisted, or did not read back identically.
     case persistenceFailed
-    /// A vault exists but its salt is gone. The stored wraps can only be
-    /// opened with that salt, so creating a replacement would make the loss
-    /// permanent.
+    /// A vault exists but its salt is gone. Creating a replacement would derive
+    /// different keys and make the existing encrypted material inaccessible.
     case missingFromExistingVault
     /// A Keychain read failed, so whether a vault exists is unknown. Usually
     /// transient: the next unlock retries.
@@ -83,13 +108,17 @@ final class VaultStore {
     private let pbkdf2SaltAccount     = "vault.pbkdf2.salt"
 
     // Secure Enclave wrap versioning.
-    // Markers: absent or 1 = legacy v1 wrap, 2 = SE-wrapped.
+    // Markers: absent or 1 = legacy v1 wrap, 2 = SE-wrapped. Each wrap
+    // migrates independently; never infer one marker from another.
     // ".next" accounts stage a migration; the marker is the atomic switch.
     private let wrapVersionAccount        = "vault.wrap.version"
     private let masterPatternNextAccount  = "master.wrapped.pattern.next"
     private let hashNextAccount           = "pattern.hash.next"
-    // Set before the SE state is destroyed and cleared only once every write
-    // of a re-key has landed, so an interrupted re-key stays detectable.
+    // Covers rekeyPattern's window: it
+    // regenerates the SE state BEFORE it can write the new wrap, so a crash
+    // or a failed Keychain write in between leaves the primary wrap bound to
+    // the dead keypair while the SE reads healthy. Set before the SE state is
+    // destroyed, cleared only after every write of the re-key has landed.
     private let patternRepairPendingAccount = "pattern.repair.pending"
 
     // MARK: - Credential key derivation
@@ -320,20 +349,20 @@ final class VaultStore {
 
     /// Generates a new random master key, wraps it with the pattern-derived key,
     /// and stores both the wrapped master key and a pattern hash for fast verification.
-    /// Call this once when the user sets their pattern during onboarding.
+    /// Call this once during initial vault setup.
     ///
     /// New vaults land at v2 directly when the Secure Enclave is usable, with
     /// an EXPLICIT v2 target: the marker does not exist yet, so deriving the
     /// version from it would produce a v1 wrap and then stamp the vault v2,
     /// which bricks pattern unlock on the very next attempt. The marker is
     /// written last and must match the material actually produced.
-    /// Returns false when any Keychain write fails; callers must not advance
-    /// onboarding or treat the vault as created.
+    /// Returns false when any Keychain write fails; callers must not treat the
+    /// vault as created.
     func setupVault(pattern: [Int]) -> Bool {
         do { return try setupVaultThrowing(pattern: pattern) }
         catch {
-            // Salt unavailable: leave nothing half-written so onboarding can
-            // retry cleanly, and never advance as if the vault were created.
+            // Salt unavailable: leave nothing half-written so setup can retry
+            // cleanly.
             clearStoredPattern()
             return false
         }
@@ -365,11 +394,12 @@ final class VaultStore {
         guard storeMasterKey(masterKey, wrappedWith: key, account: masterPatternAccount),
               storeHash(of: key, account: hashAccount),
               writeWrapVersion(target) else {
-            // Partial Keychain state is worse than nothing: clear so onboarding
-            // can retry cleanly rather than leave wrap/hash/marker out of sync.
+            // Partial Keychain state is worse than nothing: clear so setup can
+            // retry cleanly rather than leave wrap/hash/marker out of sync.
             clearStoredPattern()
             return false
         }
+
         return true
     }
 
@@ -404,9 +434,9 @@ final class VaultStore {
         }
         guard promoteStagedWrapIfNeeded() else { return .failed }
         // Snapshot after promote so rollback restores the live primary, not a
-        // stale pre-promotion blob. Optional by contract: the verify and
-        // unwrap above mean a wrap must exist here, but treating "absent" as a
-        // path does not repeat that assumption.
+        // stale pre-promotion blob. The value remains optional so the rollback
+        // contract can handle absence without introducing a separate failure
+        // path.
         let previousWrapped = keychainRead(account: masterPatternAccount)
         guard storeWrapAndHash(
             masterKey: masterKey,
@@ -422,10 +452,10 @@ final class VaultStore {
 
     /// Migrates a legacy vault that used the pattern-derived key directly as the master key.
     /// Wraps the existing key under the new architecture without changing any encrypted data.
-    /// Always lands at v1;
-    /// the vault migrates to v2 at its next successful pattern unlock. Callers
-    /// must never reach this on a v2 vault; the unlock path gates it.
-    /// Returns false when wrap/hash/marker persistence fails, so a caller
+    /// Always lands at v1; the vault migrates to v2 at its next successful
+    /// pattern unlock. Callers must never reach this on a v2 vault; the unlock
+    /// path gates it.
+    /// Returns false when wrap/hash/marker persistence fails, since the caller must
     /// throw rather than leave a vault with no pattern wrap.
     func setupVault(pattern: [Int], existingKey: SymmetricKey) -> Bool {
         promoteStagedWrapIfNeeded()
@@ -450,7 +480,7 @@ final class VaultStore {
     /// Wraps the existing master key with a phrase-derived key and stores it.
     /// Call this after setupVault, once the user has their recovery phrase.
     /// Returns false if no master key is available to wrap, or if persisting the
-    /// wrapped key fails. Callers MUST surface this rather than assume success,
+    /// wrapped key fails, callers MUST surface this rather than assume success,
     /// otherwise the user keeps a recovery phrase that can never unlock the vault.
     @discardableResult
     func storeRecoveryPhrase(_ words: [String], unlockedWith pattern: [Int]) -> Bool {
@@ -468,7 +498,7 @@ final class VaultStore {
         resolvedMasterKey(pattern: pattern)
     }
 
-    /// Version resolver, unwrap side, where a stale marker is healed. The
+    /// Version resolver, unwrap side: the self-heal lives here. The marker
     /// chooses which candidate to try first; the authenticated unwrap decides
     /// what is true. The unwrap is attempted even when the hash disagreed:
     /// AES-GCM authentication is definitive and a stale hash must not veto it.
@@ -519,10 +549,9 @@ final class VaultStore {
     /// Writes a new master-key wrap and its matching pattern hash. If the hash
     /// write fails after the wrap succeeded, restores `previousWrapped` so the
     /// vault stays unlockable with the pattern that still matches the hash.
-    /// `previousWrapped` is nil when no wrap existed yet (a first-time bind,
-    /// e.g. a pattern set for the first time). There is then nothing to
-    /// roll back to, so a failed hash write removes the wrap this call just
-    /// made rather than restoring an earlier one.
+    /// `previousWrapped` is nil when no wrap existed yet, a first-time bind.
+    /// There is then nothing to roll back to, so a failed hash write removes
+    /// the wrap this call just made rather than restoring an earlier one.
     private func storeWrapAndHash(
         masterKey: SymmetricKey,
         wrappingKey: SymmetricKey,
@@ -548,27 +577,27 @@ final class VaultStore {
         verify(pattern)
     }
 
-    /// Version resolver, verify side. READ-ONLY, because it is called from non-auth
+    /// Version resolver, verify side. READ-ONLY, because this is called from non-auth
     /// contexts, so healing never happens here;
     /// it lives in the unwrap path that follows a successful gate.
     ///
     /// The marker chooses which candidate to try first; both candidates share
-    /// one PBKDF2 run. The fallback is unconditional: the marker can outlive
-    /// the material (an older build rewrites wrap and hash
-    /// as v1 but cannot touch a marker it has never heard of), and without
-    /// the fallback the CORRECT pattern reads as a mismatch in that state.
+    /// one PBKDF2 run. The persisted marker and stored material can temporarily
+    /// disagree during compatibility transitions, so both supported
+    /// constructions are checked.
     private func verify(_ pattern: [Int]) -> PatternVerification {
         // A vault whose repair is pending has a hash bound to a dead SE
-        // keypair. Comparing against it is meaningless: the CORRECT pattern
-        // would read as a mismatch and burn unlock attempts. Surface
+        // keypair. Comparing against it is meaningless: the correct pattern
+        // would read as a mismatch and consume an unlock attempt. Surface
         // unavailable instead.
         if keychainRead(account: patternRepairPendingAccount) != nil {
             return .unavailable
         }
         guard let stored = storedPatternHash() else { return .mismatch }
 
-        // A salt failure means the check cannot run at all, which is what
-        // .unavailable exists for.
+        // A salt failure means the check cannot run at all, which is exactly
+        // what .unavailable exists for: route to recovery without consuming an
+        // attempt.
         guard let patternKey = try? deriveKey(from: pattern) else { return .unavailable }
         let marker = currentWrapVersion()
         let order: [WrapVersion] = marker == .v2 ? [.v2, .v1] : [.v1, .v2]
@@ -611,7 +640,7 @@ final class VaultStore {
         migrateWrapIfNeeded(pattern: pattern, key: masterKey)
     }
 
-    /// The staged migration. The primary
+    /// The staged wrap migration. The primary
     /// account is never mutated while the marker still says v1: the new wrap
     /// goes to a side account, and the marker write is the single atomic
     /// switch. Readers prefer the side account while the marker is v2, so the
@@ -682,10 +711,13 @@ final class VaultStore {
     }
 
     private func rekeyPatternThrowing(_ newPattern: [Int], masterKey: SymmetricKey) throws -> Bool {
-        // Marks the vault as needing repair before the SE state is destroyed,
-        // so an interrupted re-key stays detectable. Cleared only once every
-        // write below has landed; if the flag cannot be written, abort before
-        // destroying anything.
+        // From the SE deletion below
+        // until the last write at the bottom, a crash or write failure leaves
+        // the primary wrap bound to a dead keypair while the SE reads
+        // healthy. The flag keeps the broken state detectable so the repair
+        // is offered again; it is cleared only when everything has landed.
+        // The flags ARE the protection, so if they cannot be written the
+        // repair aborts here, before anything has been destroyed.
         guard keychainWrite(Data([1]), account: patternRepairPendingAccount) else { return false }
         deleteStagedWrap()
         SecureEnclaveKey.delete()
@@ -771,7 +803,7 @@ final class VaultStore {
     /// `appendingPathComponent` does not reject `..`, so without this a filename
     /// could resolve outside the vault directory entirely.
     ///
-    /// The index file (`index`) is not a UUID,
+    /// The reserved index filenames are not UUIDs,
     /// so this rejects them too. That is intended: they have their own URL
     /// accessors and must never be reachable through a per-file call.
     private nonisolated func validatedFileURL(_ filename: String) throws -> URL {
@@ -790,21 +822,102 @@ final class VaultStore {
     }
 
     /// Encrypts `data` and writes it to disk. Returns the filename used.
-    nonisolated func writeFile(id: UUID, data: Data, key: SymmetricKey) throws -> String {
-        let encrypted = try encrypt(data, key: key)
+    ///
+    /// `meta` is required even while `BlobFormat.writeV2` is off, when it is
+    /// accepted and not written. One signature rather than two overloads: the
+    /// compiler then forces every caller, including ones added later, to supply
+    /// metadata, and there is no second write path to drift from this one.
+    ///
+    /// The flag chooses framing only. At v2 the metadata is sealed into the
+    /// blob so the file describes itself and can be identified independently
+    /// of the central index.
+    nonisolated func writeFile(id: UUID, data: Data, meta: BlobMeta, key: SymmetricKey) throws -> String {
         let filename = id.uuidString
         let url = try validatedFileURL(filename)
-        try encrypted.write(to: url, options: .atomic)
+
+        let bytes = BlobFormat.writeV2
+            ? try BlobEnvelope.seal(id: id, meta: meta, content: data, key: key)
+            : try encrypt(data, key: key)
+
+        try bytes.write(to: url, options: .atomic)
         return filename
     }
 
-    /// Reads and decrypts a file from disk.
+    /// Reads and decrypts a file from disk, in either on-disk format.
+    ///
     /// Throws `VaultError.invalidFilename` before touching the filesystem when
     /// the name is not one this store could have written.
+    ///
+    /// A v2 blob is detected by its `AWB2` magic and opened through
+    /// `BlobEnvelope`; anything else is a v1 bare AES-GCM box and takes the
+    /// original path. Mixed vaults are valid for the whole migration window, so
+    /// both must keep working indefinitely.
+    ///
+    /// The AAD identity comes from the filename, which `validatedFileURL` has
+    /// already proved parses as a UUID. That is what makes a swapped blob fail:
+    /// the bytes are bound to the name they were written under.
     nonisolated func readFile(filename: String, key: SymmetricKey) throws -> Data {
         let url = try validatedFileURL(filename)
-        let encrypted = try Data(contentsOf: url)
-        return try decrypt(encrypted, key: key)
+        let stored = try Data(contentsOf: url)
+
+        guard BlobEnvelope.isV2(stored) else {
+            return try decrypt(stored, key: key)
+        }
+        guard let id = UUID(uuidString: filename) else {
+            // Unreachable: validatedFileURL rejects a non-UUID name above.
+            throw VaultError.invalidFilename
+        }
+        return try BlobEnvelope.open(id: id, data: stored, key: key).content
+    }
+
+    /// Reads a v2 blob's metadata without reading its content.
+    ///
+    /// Returns nil for a v1 blob, which carries no embedded metadata.
+    ///
+    /// **Reads only the header and the metadata box**, never the content.
+    ///
+    /// `metaLength` is untrusted input, so it is bounded before it is used to
+    /// size a read, exactly as `BlobEnvelope` bounds it before slicing.
+    ///
+    /// Reads its own header rather than calling `readBlobHeader`: it must keep
+    /// reading from the *same* handle to reach the metadata box, and delegating
+    /// would open and close a second one.
+    nonisolated func readFileMeta(filename: String, key: SymmetricKey) throws -> BlobMeta? {
+        let url = try validatedFileURL(filename)
+        guard let id = UUID(uuidString: filename) else { return nil }
+
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        guard let header = try handle.read(upToCount: BlobEnvelope.headerLength),
+              BlobEnvelope.isV2(header) else {
+            return nil                      // v1, or too short to be v2
+        }
+        let metaLength = Int(header.subdata(in: 7..<11).withUnsafeBytes {
+            UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self))
+        })
+        guard metaLength > 0, metaLength <= BlobEnvelope.maxMetaLength else {
+            throw VaultError.invalidBlobFormat
+        }
+        guard let metaBox = try handle.read(upToCount: metaLength),
+              metaBox.count == metaLength else {
+            throw VaultError.invalidBlobFormat
+        }
+        return try BlobEnvelope.openMeta(id: id, header: header, metaBox: metaBox, key: key)
+    }
+
+    /// Reads only a blob's leading header bytes, without loading the file.
+    ///
+    /// Returns however many bytes exist, up to a header's length, so a file
+    /// shorter than a header yields a short `Data` rather than nil, and `isV2`
+    /// rejects it on length. Nil means the file was empty.
+    ///
+    /// Reads at most the fixed header length because format detection requires
+    /// only those leading bytes.
+    nonisolated func readBlobHeader(at url: URL) throws -> Data? {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: BlobEnvelope.headerLength)
     }
 
     /// Deletes a file from disk.
@@ -823,37 +936,257 @@ final class VaultStore {
         vaultDirectory.appendingPathComponent("index")
     }
 
-    /// Encrypts and saves the main vault's category index.
-    nonisolated func saveIndex(_ categories: [CategoryModel], key: SymmetricKey) {
-        writeIndex(categories, key: key, to: indexURL)
+    /// Last-known-good copy of the main index.
+    ///
+    /// Written from the file **already on disk** before each save, never from
+    /// the list about to be written. The spare is therefore one save behind.
+    private nonisolated var indexBackupURL: URL {
+        vaultDirectory.appendingPathComponent("index.bak")
     }
 
-    /// Loads and decrypts the main vault's category index.
+
+
+    /// Encrypts and saves the main vault's category index.
+    /// Throws when the index could not be written; callers must surface that
+    /// rather than report a change as saved.
+    nonisolated func saveIndex(_ categories: [CategoryModel], key: SymmetricKey) throws {
+        try writeIndex(categories, key: key, to: indexURL, backup: indexBackupURL)
+    }
+
+    /// Loads the main vault's category index, for display-only callers.
+    /// Anything that must tell "empty" from "damaged" uses `loadIndexResult`.
     nonisolated func loadIndex(key: SymmetricKey) -> [CategoryModel] {
-        readIndex(key: key, from: indexURL)
+        loadIndexResult(key: key).categories
+    }
+
+    /// Loads the main index, distinguishing missing from damaged.
+    nonisolated func loadIndexResult(key: SymmetricKey) -> IndexLoadResult {
+        loadIndex(key: key, primary: indexURL, backup: indexBackupURL)
+    }
+
+    /// Atomically moves `source` onto `destination`, replacing it if present.
+    ///
+    /// POSIX `rename(2)`. Either the destination is the old file or it is the
+    /// new one; there is no window where it is missing, and a failure performs
+    /// no partial replacement. That defined behaviour is why this is used rather
+    /// than `FileManager.replaceItemAt`, whose error path does not promise the
+    /// destination is left where it was.
+    ///
+    /// Both paths must be on the same filesystem, which for two files in the
+    /// vault directory they are.
+    nonisolated func renameAtomically(from source: URL, to destination: URL) throws {
+        // `errno` is captured inside the closure, immediately after the call.
+        // Reading it later, while building an NSError, say, risks any
+        // intervening Swift or Foundation work having overwritten it.
+        let code: Int32 = source.withUnsafeFileSystemRepresentation { src in
+            destination.withUnsafeFileSystemRepresentation { dst in
+                guard let src, let dst else { return EINVAL }
+                return rename(src, dst) == 0 ? 0 : errno
+            }
+        }
+        guard code == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "rename failed: \(String(cString: strerror(code)))"])
+        }
     }
 
     /// Encrypts a category index to disk using ChaCha20-Poly1305.
-    private nonisolated func writeIndex(_ categories: [CategoryModel], key: SymmetricKey, to url: URL) {
-        guard let json = try? JSONEncoder().encode(categories) else { return }
-        guard let sealed = try? ChaChaPoly.seal(json, using: key) else { return }
-        try? sealed.combined.write(to: url, options: .atomic)
+    ///
+    /// **Copies the file already on disk to `backup` first**, never the list
+    /// about to be written. The spare is therefore one save behind.
+    /// Encode, seal, and write failures are reported to the caller.
+    ///
+    /// The spare copy is best-effort and deliberately not part of that: failing
+    /// to refresh it does not lose the change being written, and refusing the
+    /// save because the spare could not be updated would be worse than having a
+    /// spare one save older.
+    private nonisolated func writeIndex(_ categories: [CategoryModel], key: SymmetricKey,
+                                        to url: URL, backup: URL) throws {
+        let json = try JSONEncoder().encode(categories)
+        let sealed = try ChaChaPoly.seal(json, using: key)
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            try? fm.removeItem(at: backup)
+            try? fm.copyItem(at: url, to: backup)
+        }
+        try sealed.combined.write(to: url, options: .atomic)
     }
 
-    /// Decrypts a category index from disk. Returns empty array if not found.
-    private nonisolated func readIndex(key: SymmetricKey, from url: URL) -> [CategoryModel] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+    /// Loads an index while distinguishing an absent index from unreadable
+    /// data, healing from the spare when the primary cannot be read.
+    ///
+    /// **Absence is never damage.** A new vault has no index. Damage means bytes
+    /// exist and cannot be opened. Treating absence as damage blocks saves on a
+    /// vault that is simply empty.
+    private nonisolated func loadIndex(key: SymmetricKey, primary: URL, backup: URL) -> IndexLoadResult {
+        let fm = FileManager.default
+        let hasPrimary = fm.fileExists(atPath: primary.path)
+        let hasBackup = fm.fileExists(atPath: backup.path)
+
+        // Neither copy exists: a new vault, before its first import.
+        guard hasPrimary || hasBackup else { return .missing }
+
+        if hasPrimary, let categories = decodeIndex(key: key, from: primary) {
+            return .ok(categories)
+        }
+
+        // The primary is missing or unreadable. Try the spare, and promote it
+        // so the next save has a healthy file to copy from.
+        //
+        // Note the primary being *absent* is handled here rather than as
+        // `.missing`: a vault whose index was deleted while the spare survived
+        // still has a usable file list, and discarding it would throw away
+        // folders and custom categories the spare still holds.
+        if hasBackup, let categories = decodeIndex(key: key, from: backup) {
+            if let data = try? Data(contentsOf: backup) {
+                try? data.write(to: primary, options: .atomic)
+            }
+            return .ok(categories)
+        }
+
+        // At least one copy exists and nothing opened: damage, not emptiness.
+        return .damaged
+    }
+
+    /// Decodes an index and returns nil when its bytes cannot be read,
+    /// authenticated, or decoded.
+    private nonisolated func decodeIndex(key: SymmetricKey, from url: URL) -> [CategoryModel]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
         if let box = try? ChaChaPoly.SealedBox(combined: data),
            let json = try? ChaChaPoly.open(box, using: key),
            let categories = try? JSONDecoder().decode([CategoryModel].self, from: json) {
             return categories
         }
-        // Fallback for any index written with AES-GCM before this version
+        // Fallback for legacy AES-GCM indexes.
         guard let json = try? decrypt(data, key: key),
               let categories = try? JSONDecoder().decode([CategoryModel].self, from: json)
-        else { return [] }
+        else { return nil }
         return categories
     }
+
+
+    // MARK: - v1 to v2 migration
+
+    /// Suffix for a blob being rewritten.
+    ///
+    /// Distinguishable from a blob (a bare UUID) and from the index files, so a
+    /// leftover can be identified and swept. `validatedFileURL` already rejects
+    /// it, since it is not a bare UUID: a temp file can never be read or deleted
+    /// through the normal file path, which is correct.
+    nonisolated static let migrationTempSuffix = ".migrating"
+
+    /// Size of a blob on disk, or nil if it is absent.
+    ///
+    /// Ciphertext size, not plaintext: migration orders by the cost of the work,
+    /// which is what will actually be read and written.
+    nonisolated func blobSizeOnDisk(id: UUID) -> Int? {
+        guard let url = try? validatedFileURL(id.uuidString),
+              let values = try? url.resourceValues(forKeys: [.fileSizeKey]) else {
+            return nil
+        }
+        return values.fileSize
+    }
+
+    /// One file's migration outcome, for a caller to count.
+    enum MigrationStep: Equatable {
+        /// Rewritten as v2.
+        case migrated
+        /// Already v2, or belongs to another context. Nothing to do.
+        case skipped
+        /// Could not be rewritten. The original is untouched and openable.
+        case failed
+    }
+
+    /// Rewrites one v1 blob as a v2 envelope, taking its metadata from the index
+    /// row that describes it.
+    ///
+    /// **Atomic.** The new blob is written to `<uuid>.migrating`, flushed, and
+    /// then renamed over the original with POSIX `rename`. A crash leaves either
+    /// the intact v1 blob or the complete v2 blob, never a partial file, and a
+    /// failed rename performs no partial replacement, the original is still
+    /// there and still readable.
+    ///
+    /// **Never destructive on failure.** Every early return leaves the original
+    /// unchanged and readable.
+    ///
+    /// Metadata comes from the index rather than the blob, because a v1 blob has
+    /// none. That is the only reason migration needs the index at all, and why
+    /// it must not run while the index is damaged.
+    nonisolated func migrateBlobToV2(id: UUID, meta: BlobMeta, key: SymmetricKey) -> MigrationStep {
+        let filename = id.uuidString
+        guard let url = try? validatedFileURL(filename) else { return .failed }
+
+        // Decide from the bounded header before reading file content.
+        guard let header = try? readBlobHeader(at: url) else { return .failed }
+        // Already migrated, or written by a newer version. Not an error.
+        guard !BlobEnvelope.isV2(header) else { return .skipped }
+
+        guard let existing = try? Data(contentsOf: url) else { return .failed }
+
+        // Only blobs this key can open are eligible. Re-sealing ciphertext from
+        // another context under this key would make it inaccessible there.
+        guard let content = try? decrypt(existing, key: key) else { return .skipped }
+
+        // Take the true size from the plaintext, not the index row. Files
+        // imported before `fileSize` existed record 0, and sealing that into the
+        // envelope would make it permanent, the envelope becomes the record of
+        // truth once the index is a rebuildable cache. Name, kind and date still
+        // come from the index, which is their only source.
+        let corrected = BlobMeta(originalName: meta.originalName,
+                                 kind: meta.kind,
+                                 createdAt: meta.createdAt,
+                                 fileSize: content.count)
+
+        guard let sealed = try? BlobEnvelope.seal(id: id, meta: corrected,
+                                                  content: content, key: key) else {
+            return .failed
+        }
+
+        let temp = vaultDirectory.appendingPathComponent(filename + Self.migrationTempSuffix)
+        do {
+            // Flush the contents before the rename, so the rename cannot reach
+            // disk while the bytes it points at have not, which would replace a
+            // readable blob with an empty one. This orders file contents against
+            // the rename; it is not a claim of full power-loss durability, which
+            // would additionally need the directory entry synced.
+            try sealed.write(to: temp)
+            let handle = try FileHandle(forWritingTo: temp)
+            try handle.synchronize()
+            try handle.close()
+
+            // POSIX `rename` has defined failure semantics: no partial
+            // replacement, so the destination is the old file or the new one,
+            // never missing.
+            try renameAtomically(from: temp, to: url)
+            return .migrated
+        } catch {
+            // `rename` performs no partial replacement, so the original blob is
+            // still exactly where it was and still readable.
+            try? FileManager.default.removeItem(at: temp)
+            return .failed
+        }
+    }
+
+    /// Deletes any `.migrating` file left by an interrupted rewrite.
+    ///
+    /// Safe unconditionally: the original blob is intact by construction, so a
+    /// temp file is always redundant. The suffix is not a valid UUID string, so
+    /// normal blob enumeration ignores it until this housekeeping pass.
+    @discardableResult
+    nonisolated func sweepMigrationTempFiles() -> Int {
+        guard let names = try? FileManager.default.contentsOfDirectory(
+            atPath: vaultDirectory.path) else { return 0 }
+        var swept = 0
+        for name in names where name.hasSuffix(Self.migrationTempSuffix) {
+            try? FileManager.default.removeItem(
+                at: vaultDirectory.appendingPathComponent(name))
+            swept += 1
+        }
+        return swept
+    }
+
 
     // MARK: - Keychain helpers
 
@@ -928,4 +1261,9 @@ enum VaultError: Error, Equatable {
     /// `fileNotFound`: a missing file is ordinary, but an invalid name means the
     /// index is corrupt or a caller is passing something it should not.
     case invalidFilename
+    /// The bytes are not a well-formed v2 blob envelope: wrong magic, unknown
+    /// version or layout, or a length field that does not fit the file.
+    /// Distinct from a failed decrypt, which means the framing was fine and the
+    /// key or AAD was wrong.
+    case invalidBlobFormat
 }
