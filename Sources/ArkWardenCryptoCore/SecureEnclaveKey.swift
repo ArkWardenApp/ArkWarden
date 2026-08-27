@@ -61,6 +61,12 @@ private nonisolated struct SecuritySecureEnclaveDeletionClient:
     }
 }
 
+private nonisolated enum SecureEnclavePrivateKeyReadResult {
+    case found(SecKey)
+    case notFound
+    case failed(OSStatus)
+}
+
 /// A configured Secure Enclave key used to derive a stable device-bound secret.
 ///
 /// The private key is a permanent, non-extractable P-256 key. The peer public
@@ -75,39 +81,62 @@ public struct SecureEnclaveKey {
 
     private let configuration: SecureEnclaveKeyConfiguration
     private let deletionClient: any SecureEnclaveDeletionClient
+    private let peerKeychainClient: any KeychainClient
 
     public init(configuration: SecureEnclaveKeyConfiguration) {
         self.configuration = configuration
         self.deletionClient = SecuritySecureEnclaveDeletionClient()
+        self.peerKeychainClient = SecurityKeychainClient()
     }
 
     init(
         configuration: SecureEnclaveKeyConfiguration,
-        deletionClient: any SecureEnclaveDeletionClient
+        deletionClient: any SecureEnclaveDeletionClient,
+        peerKeychainClient: any KeychainClient = SecurityKeychainClient()
     ) {
         self.configuration = configuration
         self.deletionClient = deletionClient
+        self.peerKeychainClient = peerKeychainClient
     }
 
     public var isAvailable: Bool {
         SecureEnclave.isAvailable
     }
 
-    /// Loads the private key or creates it, then ensures its peer public key is
-    /// available. Returns false when any required step fails.
+    /// Loads a complete key pair or creates both halves for a fresh setup.
+    /// Existing private keys never cause a missing peer to be replaced.
     @discardableResult
     public func loadOrCreate() -> Bool {
         guard isAvailable else { return false }
-        guard loadPrivateKey() != nil || createPrivateKey() != nil else {
+
+        switch readPrivateKey() {
+        case .found:
+            return ensurePeerPublic(createIfMissing: false)
+        case .failed:
+            return false
+        case .notFound:
+            // A leftover peer is an inconsistent state, not a fresh setup.
+            guard case .notFound = readPeerPublicData() else {
+                return false
+            }
+        }
+
+        guard createPrivateKey() != nil else { return false }
+        guard ensurePeerPublic(createIfMissing: true) else {
+            _ = deletionClient.deletePrivateKey(
+                applicationTag: configuration.applicationTag
+            )
             return false
         }
-        return ensurePeerPublic()
+        return true
     }
 
     /// Derives 32 bytes with P-256 ECDH and the X9.63 SHA-256 KDF.
     public func sharedSecret() -> Data? {
-        guard let privateKey = loadPrivateKey(),
-              let peerPublic = loadPeerPublicKey() else { return nil }
+        guard case .found(let privateKey) = readPrivateKey(),
+              let peerPublic = loadPeerPublicKey() else {
+            return nil
+        }
         let parameters: [String: Any] = [
             SecKeyKeyExchangeParameter.requestedSize.rawValue as String: 32
         ]
@@ -136,7 +165,7 @@ public struct SecureEnclaveKey {
             && Self.deleteSucceeded(peerResult)
     }
 
-    private func loadPrivateKey() -> SecKey? {
+    private func readPrivateKey() -> SecureEnclavePrivateKeyReadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: configuration.applicationTag,
@@ -144,10 +173,19 @@ public struct SecureEnclaveKey {
             kSecReturnRef as String: true
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let result,
-              CFGetTypeID(result) == SecKeyGetTypeID() else { return nil }
-        return (result as! SecKey)
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            guard let result,
+                  CFGetTypeID(result) == SecKeyGetTypeID() else {
+                return .failed(errSecDecode)
+            }
+            return .found(result as! SecKey)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .failed(status)
+        }
     }
 
     private func createPrivateKey() -> SecKey? {
@@ -173,8 +211,15 @@ public struct SecureEnclaveKey {
         return SecKeyCreateRandomKey(attributes as CFDictionary, &error)
     }
 
-    private func ensurePeerPublic() -> Bool {
-        if readPeerPublicData() != nil { return true }
+    func ensurePeerPublic(createIfMissing: Bool) -> Bool {
+        switch readPeerPublicData() {
+        case .found(let data):
+            return peerPublicKey(from: data) != nil
+        case .failed:
+            return false
+        case .notFound:
+            guard createIfMissing else { return false }
+        }
 
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -193,7 +238,13 @@ public struct SecureEnclaveKey {
     }
 
     private func loadPeerPublicKey() -> SecKey? {
-        guard let data = readPeerPublicData() else { return nil }
+        guard case .found(let data) = readPeerPublicData() else {
+            return nil
+        }
+        return peerPublicKey(from: data)
+    }
+
+    private func peerPublicKey(from data: Data) -> SecKey? {
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeyClass as String: kSecAttrKeyClassPublic
@@ -206,39 +257,24 @@ public struct SecureEnclaveKey {
         )
     }
 
-    private func readPeerPublicData() -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: configuration.service,
-            kSecAttrAccount as String: configuration.peerPublicAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else {
-            return nil
-        }
-        return result as? Data
+    private func readPeerPublicData() -> KeychainReadResult {
+        peerKeychainClient.read(
+            service: configuration.service,
+            account: configuration.peerPublicAccount
+        )
     }
 
     private func writePeerPublicData(_ data: Data) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: configuration.service,
-            kSecAttrAccount as String: configuration.peerPublicAccount
-        ]
-        let update: [String: Any] = [kSecValueData as String: data]
-        let updateStatus = SecItemUpdate(
-            query as CFDictionary,
-            update as CFDictionary
-        )
-        if updateStatus == errSecItemNotFound {
-            var add = query
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        switch peerKeychainClient.upsert(
+            data,
+            service: configuration.service,
+            account: configuration.peerPublicAccount
+        ) {
+        case .success:
+            return true
+        case .failed:
+            return false
         }
-        return updateStatus == errSecSuccess
     }
 
     private static func deleteSucceeded(_ result: KeychainDeleteResult) -> Bool {
