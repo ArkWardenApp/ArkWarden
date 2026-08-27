@@ -34,7 +34,8 @@ encryption is upgraded automatically.
 ArkWarden compiles this package directly into the app, so the code here is the
 code that runs.
 
-The package targets iOS 18 or later. Learn more from ArkWarden's
+The package requires Swift 6.1 or later and targets iOS 18 or later. Learn more
+from ArkWarden's
 [security overview](https://arkwarden.app/security/) and
 [encryption page](https://arkwarden.app/encryption/).
 
