@@ -82,7 +82,10 @@ public enum FileEncryption {
         )
     }
 
-    public static func sealLegacy(_ plaintext: Data, key: SymmetricKey) throws -> Data {
+    /// Combined-nonce AES-GCM box with no domain AAD. Remaining production
+    /// use is leftover files and key wraps. New file blobs should use
+    /// `sealV2` or `sealV2Chunked`.
+    public static func sealUnauthenticatedBox(_ plaintext: Data, key: SymmetricKey) throws -> Data {
         let sealed = try AES.GCM.seal(plaintext, using: key)
         guard let combined = sealed.combined else {
             throw FileEncryptionError.encryptionFailed
@@ -90,11 +93,30 @@ public enum FileEncryption {
         return combined
     }
 
-    public static func openLegacy(_ ciphertext: Data, key: SymmetricKey) throws -> Data {
+    @available(*, deprecated, message: "Use sealV2 or sealV2Chunked for new file blobs. Leftover files and key wraps should call sealUnauthenticatedBox.")
+    public static func sealLegacy(_ plaintext: Data, key: SymmetricKey) throws -> Data {
+        try sealUnauthenticatedBox(plaintext, key: key)
+    }
+
+    /// Reader for combined-nonce AES-GCM boxes with no domain AAD. Remaining
+    /// production use is leftover files and key wraps. Versioned blobs should
+    /// use `openV2` or `openV2Stream`.
+    public static func openUnauthenticatedBox(_ ciphertext: Data, key: SymmetricKey) throws -> Data {
         let box = try AES.GCM.SealedBox(combined: ciphertext)
         return try AES.GCM.open(box, using: key)
     }
 
+    @available(*, deprecated, message: "Use openV2 or openV2Stream for versioned blobs. Leftover files and key wraps should call openUnauthenticatedBox.")
+    public static func openLegacy(_ ciphertext: Data, key: SymmetricKey) throws -> Data {
+        try openUnauthenticatedBox(ciphertext, key: key)
+    }
+
+    /// Seals a contiguous v2 envelope.
+    ///
+    /// `metadata.fileSize` must equal `content.count`. A mismatch would mint a
+    /// self-inconsistent envelope; this method throws `invalidBlobFormat`
+    /// instead. App import already matches the two; this check is for external
+    /// callers of the public API.
     public static func sealV2(
         id: UUID,
         metadata: BlobMeta,
@@ -160,6 +182,11 @@ public enum FileEncryption {
     /// Chunked content is authenticated and emitted one bounded chunk at a
     /// time. The contiguous compatibility layout remains a single AES-GCM box
     /// and therefore still requires whole-box memory internally.
+    ///
+    /// Authenticated chunk plaintext may be written to `writePlaintext` before
+    /// the trailing or `fileSize` check. Callers must treat the destination as
+    /// unpublished until this method returns. This method does not roll back
+    /// bytes already given to `writePlaintext`.
     public static func openV2Stream(
         id: UUID,
         key: SymmetricKey,
@@ -279,12 +306,17 @@ private enum BlobEnvelope {
         }
     }
 
+    /// Seals a contiguous v2 envelope. `metadata.fileSize` must equal
+    /// `content.count` or this throws `invalidBlobFormat`.
     static func seal(
         id: UUID,
         metadata: BlobMeta,
         content: Data,
         key: SymmetricKey
     ) throws -> Data {
+        guard metadata.fileSize == content.count else {
+            throw FileEncryptionError.invalidBlobFormat
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let metadataJSON = try encoder.encode(metadata)
@@ -389,6 +421,7 @@ private enum BlobEnvelope {
     }
 
     static func openMetadata(id: UUID, data: Data, key: SymmetricKey) throws -> BlobMeta {
+        let data = Data(data)
         let metadataBytes = try metadataSlice(of: data)
         return try openMetadata(
             id: id,
@@ -418,6 +451,7 @@ private enum BlobEnvelope {
         data: Data,
         key: SymmetricKey
     ) throws -> (metadata: BlobMeta, content: Data) {
+        let data = Data(data)
         var offset = 0
         var content = Data()
         let metadata = try openStream(
@@ -476,6 +510,9 @@ private enum BlobEnvelope {
                 using: key,
                 authenticating: contentAAD(id: id)
             )
+            guard plaintext.count == metadata.fileSize else {
+                throw FileEncryptionError.invalidBlobFormat
+            }
             try writePlaintext(plaintext)
 
         case .chunked:
@@ -544,6 +581,7 @@ private enum BlobEnvelope {
     }
 
     private static func metadataSlice(of data: Data) throws -> Data {
+        let data = Data(data)
         let header = try validateHeader(data.prefix(headerLength))
         guard headerLength + header.metadataLength <= data.count else {
             throw FileEncryptionError.invalidBlobFormat

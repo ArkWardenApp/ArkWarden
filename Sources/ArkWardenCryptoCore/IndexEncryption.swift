@@ -78,6 +78,7 @@ public enum IndexEncryption {
         expectedContext: IndexContext,
         key: SymmetricKey
     ) throws -> OpenedIndex {
+        let encryptedIndex = Data(encryptedIndex)
         if IndexEnvelope.hasCurrentMagic(encryptedIndex) {
             return try IndexEnvelope.open(
                 encryptedIndex,
@@ -114,7 +115,7 @@ public enum IndexEncryption {
         key: SymmetricKey
     ) throws -> Data {
         do {
-            return try FileEncryption.openLegacy(encryptedIndex, key: key)
+            return try FileEncryption.openUnauthenticatedBox(encryptedIndex, key: key)
         } catch {
             throw IndexEncryptionError.authenticationFailed
         }
@@ -171,6 +172,7 @@ private enum IndexEnvelope {
         expectedContext: IndexContext,
         key: SymmetricKey
     ) throws -> OpenedIndex {
+        let envelope = Data(envelope)
         let identity = try parseHeader(envelope)
         guard identity.context == expectedContext else {
             throw IndexEncryptionError.unexpectedContext
@@ -211,6 +213,7 @@ private enum IndexEnvelope {
     }
 
     private static func parseHeader(_ envelope: Data) throws -> IndexEnvelopeIdentity {
+        let envelope = Data(envelope)
         guard hasCurrentMagic(envelope), envelope.count >= headerLength else {
             throw IndexEncryptionError.invalidFormat
         }

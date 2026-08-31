@@ -6,6 +6,20 @@ public nonisolated enum WrapVersion: Equatable {
     case v1, v2
 }
 
+/// Typed version-marker read. Missing marker is `.found(.v1)`. A failed
+/// Keychain read is `.failed`, not a v1 vault.
+public nonisolated enum WrapVersionReadResult: Equatable {
+    case found(WrapVersion)
+    case failed
+}
+
+/// Presence of a Keychain item without collapsing a failed read.
+public nonisolated enum KeychainPresence: Equatable {
+    case present
+    case absent
+    case unavailable
+}
+
 public nonisolated enum PatternBindingResult: Equatable {
     case success(WrapVersion)
     case failedRestored
@@ -116,11 +130,6 @@ private nonisolated enum KeychainItemSnapshot {
     case notFound
 }
 
-private nonisolated enum WrapVersionReadResult {
-    case found(WrapVersion)
-    case failed
-}
-
 nonisolated protocol KeychainClient {
     func read(service: String, account: String) -> KeychainReadResult
     func upsert(
@@ -172,7 +181,12 @@ nonisolated struct SecurityKeychainClient: KeychainClient {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        let update: [String: Any] = [kSecValueData as String: data]
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        // A failed class-carrying update is a failed write. Do not retry
+        // value-only: that would report success while leaving a weaker class.
         let updateStatus = SecItemUpdate(
             query as CFDictionary,
             update as CFDictionary
@@ -261,25 +275,41 @@ public struct MasterKeyProtection {
     /// must use `currentWrapVersionResult()` and treat `.failed` as
     /// unavailable.
     public func currentWrapVersion() -> WrapVersion {
-        keychainRead(account: configuration.pattern.version)?.first == 2
-            ? .v2
-            : .v1
+        if case .found(let version) = currentWrapVersionResult() {
+            return version
+        }
+        return .v1
     }
 
+    public func currentWrapVersionResult() -> WrapVersionReadResult {
+        switch keychainReadResult(account: configuration.pattern.version) {
+        case .found(let data):
+            return .found(data.first == 2 ? .v2 : .v1)
+        case .notFound:
+            return .found(.v1)
+        case .failed:
+            return .failed
+        }
+    }
+
+    /// Display helper. A failed wrap read is treated as absent.
     public func hasStoredPattern() -> Bool {
-        keychainRead(account: configuration.pattern.wrap) != nil
+        storedPatternPresence() == .present
+    }
+
+    public func storedPatternPresence() -> KeychainPresence {
+        presence(keychainReadResult(account: configuration.pattern.wrap))
     }
 
     /// Display helper. A failed Keychain read is treated as "not pending."
-    /// Authorize and unlock paths must use the typed repair-pending read and
-    /// treat `.failed` as unavailable.
+    /// Authorize and unlock paths must use `repairPendingPresence()` and
+    /// treat `.unavailable` as unavailable.
     public func hasRepairPending() -> Bool {
-        if case .found = keychainReadResult(
-            account: configuration.pattern.repairPending
-        ) {
-            return true
-        }
-        return false
+        repairPendingPresence() == .present
+    }
+
+    public func repairPendingPresence() -> KeychainPresence {
+        presence(keychainReadResult(account: configuration.pattern.repairPending))
     }
 
     /// Ignored unless wrap bytes for this same vault generation are present,
@@ -474,7 +504,7 @@ public struct MasterKeyProtection {
             target: .v2
         ) else { return false }
         let masterData = masterKey.withUnsafeBytes { Data($0) }
-        guard let wrapped = try? FileEncryption.sealLegacy(
+        guard let wrapped = try? FileEncryption.sealUnauthenticatedBox(
             masterData,
             key: wrapKey
         ), let roundTrip = unwrapMasterKey(
@@ -506,7 +536,7 @@ public struct MasterKeyProtection {
             return .unavailable
         }
         let masterData = masterKey.withUnsafeBytes { Data($0) }
-        guard let sealed = try? FileEncryption.sealLegacy(
+        guard let sealed = try? FileEncryption.sealUnauthenticatedBox(
             masterData,
             key: newKey
         ), let roundTrip = unwrapMasterKey(
@@ -575,6 +605,7 @@ public struct MasterKeyProtection {
         } catch {
             return .unavailable
         }
+        // Empty credentials and CommonCrypto failure map here on purpose.
         guard let patternKey = try? KeyDerivation.pattern(
             pattern,
             salt: salt
@@ -613,6 +644,7 @@ public struct MasterKeyProtection {
         case .found(let data):
             wrapped = data
         }
+        // Empty credentials and CommonCrypto failure map here on purpose.
         guard let patternKey = try? KeyDerivation.pattern(
             pattern,
             salt: vaultSalt()
@@ -662,7 +694,7 @@ public struct MasterKeyProtection {
         }
 
         let keyData = masterKey.withUnsafeBytes { Data($0) }
-        guard let staged = try? FileEncryption.sealLegacy(keyData, key: wrapKey),
+        guard let staged = try? FileEncryption.sealUnauthenticatedBox(keyData, key: wrapKey),
               let roundTrip = unwrapMasterKey(
                   wrappingKey: wrapKey,
                   wrapped: staged
@@ -721,14 +753,16 @@ public struct MasterKeyProtection {
         return unwrapMasterKey(wrappingKey: wrappingKey, wrapped: wrapped)
     }
 
+    /// Unwraps a stored master key. Returns nil unless the opened plaintext
+    /// is exactly 32 bytes.
     public func unwrapMasterKey(
         wrappingKey: SymmetricKey,
         wrapped: Data
     ) -> SymmetricKey? {
-        guard let masterData = try? FileEncryption.openLegacy(
+        guard let masterData = try? FileEncryption.openUnauthenticatedBox(
             wrapped,
             key: wrappingKey
-        ) else { return nil }
+        ), masterData.count == 32 else { return nil }
         return SymmetricKey(data: masterData)
     }
 
@@ -860,7 +894,7 @@ public struct MasterKeyProtection {
         target: WrapVersion
     ) throws -> SymmetricKey? {
         try candidateKey(
-            patternKey: KeyDerivation.pattern(pattern, salt: salt),
+            patternKey: try KeyDerivation.pattern(pattern, salt: salt),
             salt: salt,
             target: target
         )
@@ -944,7 +978,7 @@ public struct MasterKeyProtection {
         account: String
     ) -> Bool {
         let masterData = masterKey.withUnsafeBytes { Data($0) }
-        guard let wrapped = try? FileEncryption.sealLegacy(
+        guard let wrapped = try? FileEncryption.sealUnauthenticatedBox(
             masterData,
             key: wrappingKey
         ) else { return false }
@@ -960,17 +994,6 @@ public struct MasterKeyProtection {
             return data
         }
         return nil
-    }
-
-    private func currentWrapVersionResult() -> WrapVersionReadResult {
-        switch keychainReadResult(account: configuration.pattern.version) {
-        case .found(let data):
-            return .found(data.first == 2 ? .v2 : .v1)
-        case .notFound:
-            return .found(.v1)
-        case .failed:
-            return .failed
-        }
     }
 
     private func snapshot(account: String) -> KeychainItemSnapshot? {
@@ -1024,6 +1047,17 @@ public struct MasterKeyProtection {
             return true
         case .failed:
             return false
+        }
+    }
+
+    private func presence(_ result: KeychainReadResult) -> KeychainPresence {
+        switch result {
+        case .found:
+            return .present
+        case .notFound:
+            return .absent
+        case .failed:
+            return .unavailable
         }
     }
 
